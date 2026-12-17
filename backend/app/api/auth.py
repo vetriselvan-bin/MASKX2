@@ -36,6 +36,7 @@ from app.models.meta import AppCredential, AppUser
 from app.schemas.auth import LoginRequest, LoginResponse, MeResponse
 from app.schemas.policy import ErrorResponse
 from app.services.auth.throttle import LoginThrottle, get_login_throttle
+from app.services.risk.auth_failures import AuthorizationFailureKind, authorization_failures
 from app.services.metadata.credentials import DEFAULT_BCRYPT_ROUNDS, hash_password, verify_password
 
 logger = logging.getLogger("maskx.auth")
@@ -104,6 +105,7 @@ def login(
     decision = throttle.check(username, address)
     if not decision.allowed:
         logger.warning("login throttled")  # no username, no address, no secret
+        authorization_failures().record_throttled_login()
         raise TooManyAttemptsError(decision.retry_after_seconds)
 
     password = body.password.get_secret_value()
@@ -118,6 +120,11 @@ def login(
     del password
     if not (password_ok and user is not None and credential is not None and user.is_active):
         throttle.record_failure(username, address)
+        # shadow-mode monitoring input: the account id when the account exists, otherwise an anonymous count
+        if user is not None:
+            authorization_failures().record(user.id, AuthorizationFailureKind.LOGIN_FAILED)
+        else:
+            authorization_failures().record_anonymous_login_failure()
         logger.info("login failed")  # one fixed line: never the username, password or reason
         raise InvalidCredentialsError(INVALID_CREDENTIALS_MESSAGE)
 

@@ -2,8 +2,8 @@
 
 ``compute_assessment(actor_id, username, events, policy, now)`` has no I/O, no clock, no randomness and no global
 state: the same events, policy and ``now`` always give the same result (order of the input does not matter). It reads
-only the six safe columns of :class:`ScoredEvent` (plus, since 4C.6.1.0, its closed ``exposure`` label, which the engine
-does not use yet) - never event metadata, SQL, parameters or values.
+only the six safe columns of :class:`ScoredEvent` plus its closed ``exposure`` label (Phase 4C.6.1) - never event
+metadata, SQL, parameters or values.
 
 Interpretation of events (see ``scoring_policy`` for the numbers)
     1. Isolation: only events whose ``actor_id`` equals the assessed actor are looked at. The grouping key is the
@@ -18,7 +18,16 @@ Interpretation of events (see ``scoring_policy`` for the numbers)
        one. Different signals add up (they are different evidence; the default weights sum to exactly 100), then the
        total is capped at 100. QUERY_SUCCESS is never a penalty; a single QUERY_DENIED is never "repeated" denial.
     6. Baseline signals (UNUSUAL_ACCESS_PATTERN / _TIME) are NOT_EVALUATED unless the policy says a baseline detector
-       exists; a persisted event of that type is evidence and triggers the signal, absence never does.
+       exists; a persisted event of that type is evidence and triggers the signal, absence never does. (The Phase
+       4C.6.1.2 shadow detectors are NOT part of this engine: they never write such events and never reach a score.)
+    7. SENSITIVE_DATA_ACCESS follows the policy's ``scoring_semantics``. Semantics 1 (legacy) is exactly the rule above
+       and ignores ``exposure``. Semantics 2 (raw exposure) judges each EXECUTION by its worst evidence
+       (RAW > UNKNOWN > MASKED_ONLY; a missing label is UNKNOWN):
+         - any RAW execution        -> TRIGGERED, full weight, only the RAW events contribute (UNKNOWN ones never
+                                       cancel valid RAW evidence);
+         - else any UNKNOWN         -> NOT_EVALUATED, 0 points (never assumed safe, never assumed raw);
+         - else only MASKED_ONLY    -> NOT_TRIGGERED, 0 points (FULL_MASK exposes nothing);
+         - else                     -> NOT_TRIGGERED.
 
 The result carries the ids of the events behind every point and a reason for every signal. Scores never grant
 anything; they can only inform later, restrictive decisions.
@@ -35,6 +44,8 @@ from app.services.risk.exposure import SensitiveExposure
 from app.services.risk.scoring_policy import (
     BASELINE_SIGNALS,
     MAX_SCORE,
+    SCORING_SEMANTICS_LEGACY,
+    SCORING_SEMANTICS_RAW_EXPOSURE,
     RiskLevel,
     RiskScoringPolicy,
     RiskSignal,
@@ -67,9 +78,9 @@ class ScoredEvent:
     execution_id: str | None
     actor_id: int
     actor_username: str
-    # Phase 4C.6.1.0: the CLOSED exposure classification of a SENSITIVE_DATA_ACCESS event (``None`` for every other
-    # type). It is evidence only - the engine does not read it yet (scoring semantics 1 is unchanged) - and it is the
-    # ONLY thing derived from the event metadata that ever reaches this layer: the metadata itself never does.
+    # Phase 4C.6.1: the CLOSED exposure classification of a SENSITIVE_DATA_ACCESS event (``None`` for every other type).
+    # Only scoring semantics 2 reads it. It is the ONLY thing derived from the event metadata that ever reaches this
+    # layer: the metadata itself never does.
     exposure: SensitiveExposure | None = None
 
     def __repr__(self) -> str:
@@ -109,6 +120,10 @@ class RiskAssessment:
     def signal(self, signal: RiskSignal) -> SignalResult:
         return next(s for s in self.signals if s.signal is signal)
 
+    @property
+    def scoring_semantics(self) -> int:
+        return self.policy.scoring_semantics if self.policy is not None else SCORING_SEMANTICS_LEGACY
+
     def __repr__(self) -> str:  # ids and numbers only
         return f"RiskAssessment(actor_id={self.actor_id}, score={self.score}, level={self.level.value})"
 
@@ -144,6 +159,42 @@ def _burst_members(times: list[datetime], threshold: int, span) -> set[int]:
         if times[i + threshold - 1] - times[i] <= span:
             covered.update(range(i, i + threshold))
     return covered
+
+
+_EXPOSURE_RANK = {SensitiveExposure.RAW: 2, SensitiveExposure.UNKNOWN: 1, SensitiveExposure.MASKED_ONLY: 0}
+
+
+def _exposure_of(e: ScoredEvent) -> SensitiveExposure:
+    return e.exposure if isinstance(e.exposure, SensitiveExposure) else SensitiveExposure.UNKNOWN
+
+
+def _raw_exposure_result(items: list[tuple[datetime, ScoredEvent]], weight: int) -> SignalResult:
+    """SENSITIVE_DATA_ACCESS under scoring semantics 2 (see rule 7 of the module documentation)."""
+    worst: dict[str, tuple[SensitiveExposure, datetime, ScoredEvent]] = {}
+    for when, e in items:  # time-sorted: on equal evidence the earliest event of the execution represents it
+        key = e.execution_id or f"event:{e.event_id}"
+        exposure = _exposure_of(e)
+        held = worst.get(key)
+        if held is None or _EXPOSURE_RANK[exposure] > _EXPOSURE_RANK[held[0]]:
+            worst[key] = (exposure, when, e)
+    ordered = sorted(worst.values(), key=lambda t: (t[1], t[2].event_id))
+    raw = [e for x, _, e in ordered if x is SensitiveExposure.RAW]
+    unknown = sum(x is SensitiveExposure.UNKNOWN for x, _, _ in ordered)
+    masked = sum(x is SensitiveExposure.MASKED_ONLY for x, _, _ in ordered)
+    signal = RiskSignal.SENSITIVE_DATA_ACCESS
+    if raw:
+        extra = f" {unknown} other access(es) had unavailable masking evidence." if unknown else ""
+        return SignalResult(signal, SignalStatus.TRIGGERED, weight, weight, tuple(e.event_id for e in raw),
+                            f"{len(raw)} sensitive access(es) exposed raw or partially masked values "
+                            f"(counted once, +{weight}).{extra}")
+    if unknown:
+        return SignalResult(signal, SignalStatus.NOT_EVALUATED, weight, 0, (),
+                            f"Not evaluated: masking evidence of {unknown} sensitive access(es) is unavailable or "
+                            f"inconsistent, so no points are assigned and nothing is assumed safe.")
+    if masked:
+        return SignalResult(signal, SignalStatus.NOT_TRIGGERED, weight, 0, (),
+                            f"{masked} sensitive access(es) returned fully masked values only (FULL_MASK); not scored.")
+    return SignalResult(signal, SignalStatus.NOT_TRIGGERED, weight, 0, (), "No matching events in the window.")
 
 
 def compute_assessment(
@@ -196,7 +247,11 @@ def compute_assessment(
             executions.setdefault(e.execution_id or f"event:{e.event_id}", (when, e))
         distinct = sorted(executions.values(), key=lambda p: (p[0], p[1].event_id))
 
-        if signal is RiskSignal.REPEATED_QUERY_DENIED:
+        if signal is RiskSignal.SENSITIVE_DATA_ACCESS and policy.scoring_semantics == SCORING_SEMANTICS_RAW_EXPOSURE:
+            res = _raw_exposure_result(items, weight)
+            if items:
+                explained.add(signal)  # also explains masked-only access that was deliberately not scored
+        elif signal is RiskSignal.REPEATED_QUERY_DENIED:
             threshold = policy.denied_repeat_threshold
             covered = _burst_members([w for w, _ in distinct], threshold, policy.denied_repeat_span)
             if covered:

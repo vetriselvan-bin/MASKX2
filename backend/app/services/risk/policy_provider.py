@@ -13,6 +13,10 @@ carries a fixed message; it never contains SQL, a path, a value or the underlyin
 
 The scoring window (24 h) and the repeated-denial rule (3 denied executions within 60 minutes) are not administrator
 settings in this phase; they are taken from the built-in default so they stay exactly as in Phase 4C.2.
+
+Phase 4C.6.1.2: the row's ``scoring_semantics`` (schema v7) travels in the snapshot. A value other than 1 or 2 is not a
+policy (fail closed). On a database that has not been migrated to v7 the column does not exist and the read fails, which
+is the same 503 - legacy behaviour is never assumed for a store whose semantics cannot be read.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ from app.services.risk.event_reader import RiskStoreUnavailableError
 from app.services.risk.scoring_policy import (
     DEFAULT_RISK_POLICY,
     MAX_SCORE,
+    SCORING_SEMANTICS_LEGACY,
     RiskScoringPolicy,
     RiskSignal,
 )
@@ -38,7 +43,7 @@ logger = logging.getLogger("maskx.risk_policy")
 
 _COLUMNS = (
     RiskPolicy.id, RiskPolicy.policy_version, RiskPolicy.scoring_weights, RiskPolicy.low_max, RiskPolicy.medium_min,
-    RiskPolicy.medium_max, RiskPolicy.high_min, RiskPolicy.maximum_score,
+    RiskPolicy.medium_max, RiskPolicy.high_min, RiskPolicy.maximum_score, RiskPolicy.scoring_semantics,
 )
 
 
@@ -47,10 +52,12 @@ class RiskPolicyUnavailableError(RiskStoreUnavailableError):
 
 
 def scoring_policy_from_values(
-    version: Any, weights_json: Any, low_max: Any, medium_min: Any, medium_max: Any, high_min: Any, maximum_score: Any
+    version: Any, weights_json: Any, low_max: Any, medium_min: Any, medium_max: Any, high_min: Any, maximum_score: Any,
+    scoring_semantics: Any = SCORING_SEMANTICS_LEGACY,
 ) -> RiskScoringPolicy:
     """Build the engine's frozen policy from stored values, re-validating everything (``RiskScoringPolicy`` refuses any
-    invalid shape). Raises ``ValueError`` / ``InvalidRiskPolicyError`` for anything that is not a valid policy."""
+    invalid shape, including a ``scoring_semantics`` other than 1 or 2). Raises ``ValueError`` /
+    ``InvalidRiskPolicyError`` for anything that is not a valid policy."""
     weights = json.loads(weights_json) if isinstance(weights_json, str) else None
     if not isinstance(weights, dict) or set(weights) != {s.value for s in RiskSignal}:
         raise ValueError("invalid stored weights")
@@ -69,6 +76,7 @@ def scoring_policy_from_values(
         medium_min=medium_min,
         high_min=high_min,
         evaluated_baseline_signals=DEFAULT_RISK_POLICY.evaluated_baseline_signals,
+        scoring_semantics=scoring_semantics,
     )
 
 
@@ -80,8 +88,10 @@ def load_active_policy(session: Session) -> RiskScoringPolicy:
         if len(rows) != 1:
             logger.error("RISK POLICY UNAVAILABLE: active_policies=%d", len(rows))
             raise RiskPolicyUnavailableError()
-        _, version, weights, low_max, medium_min, medium_max, high_min, maximum_score = rows[0]
-        return scoring_policy_from_values(version, weights, low_max, medium_min, medium_max, high_min, maximum_score)
+        _, version, weights, low_max, medium_min, medium_max, high_min, maximum_score, semantics = rows[0]
+        return scoring_policy_from_values(
+            version, weights, low_max, medium_min, medium_max, high_min, maximum_score, semantics,
+        )
     except RiskPolicyUnavailableError:
         raise
     except SQLAlchemyError as exc:

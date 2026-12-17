@@ -61,6 +61,10 @@ class RiskSignalDetail(_Response):
 
 
 class RiskAssessmentAdminResponse(_AssessmentBase):
+    scoring_semantics: Literal[1, 2] = Field(
+        description="Of the policy that produced this assessment: 1 = legacy (any sensitive access scores), "
+                    "2 = raw exposure (FULL_MASK-only access adds nothing; unknown evidence is NOT_EVALUATED)"
+    )
     signals: list[RiskSignalDetail]
     contributing_event_ids: list[str]
     reasons: list[str]

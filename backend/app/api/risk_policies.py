@@ -2,7 +2,7 @@
 
     GET    /api/risk/policies                       list versions (filter by status, paginated)
     GET    /api/risk/policies/active                the policy scoring and adaptive enforcement use right now
-    GET    /api/risk/policies/signals               the signal catalogue (names, descriptions, evaluated or not)
+    GET    /api/risk/policies/signals               the signal and scoring-semantics catalogues
     GET    /api/risk/policies/history               lifecycle trail: created / updated / cloned / activated / archived
     GET    /api/risk/policies/{id}                  one version
     POST   /api/risk/policies                       create a DRAFT
@@ -17,6 +17,10 @@ database on each request -> ``require_admin``): 401 without a valid token, 403 f
 read the organisation-wide policy. The acting user recorded in the lifecycle history is the authenticated user; no
 request field can name an actor. All responses are ``Cache-Control: no-store`` and carry configuration only. Errors use
 the shared envelope with fixed text (never SQL, a path, a credential or an internal exception message).
+
+Scoring semantics (Phase 4C.6.1.3): creating a draft REQUIRES an explicit ``scoring_semantics`` of 1 or 2 (no default,
+nothing coerced); a clone copies the source's semantics; an edit cannot change it. Existing versions keep their stored
+value, and nothing here activates a policy except an explicit activation request.
 """
 
 from __future__ import annotations
@@ -48,6 +52,7 @@ from app.schemas.risk_policy import (
     to_history_item,
     to_policy_response,
     to_preview_response,
+    to_semantics_info,
     to_signal_info,
     to_validation_response,
 )
@@ -58,6 +63,7 @@ from app.services.risk.policy_manager import (
     MAX_PAGE_SIZE,
     PolicyDefinition,
     RiskPolicyService,
+    semantics_catalogue,
     signal_catalogue,
 )
 from app.services.risk.scoring_policy import MAX_SCORE
@@ -96,6 +102,7 @@ def _definition(body: RiskPolicyCreateRequest) -> PolicyDefinition:
     return PolicyDefinition(
         name=body.policy_name, description=body.description, weights=dict(body.weights), low_max=t.low_max,
         medium_min=t.medium_min, medium_max=t.medium_max, high_min=t.high_min, maximum_score=MAX_SCORE,
+        scoring_semantics=body.scoring_semantics,
     )
 
 
@@ -136,7 +143,10 @@ def get_signals(
     response: Response, _user: CurrentUser = Depends(require_admin),
 ) -> SignalCatalogueResponse:
     _no_store(response)
-    return SignalCatalogueResponse(signals=[to_signal_info(s) for s in signal_catalogue()], maximum_score=MAX_SCORE)
+    return SignalCatalogueResponse(
+        signals=[to_signal_info(s) for s in signal_catalogue()], maximum_score=MAX_SCORE,
+        scoring_semantics=[to_semantics_info(s) for s in semantics_catalogue()],
+    )
 
 
 @router.get("/history", response_model=RiskPolicyHistoryResponse, summary="Risk policy lifecycle history",

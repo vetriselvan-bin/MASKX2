@@ -19,6 +19,7 @@ from app.core.security import (
 )
 from app.services.database import DatabaseConnector, get_connector
 from app.services.policy.service import PolicyService, hmac_configured_from_settings
+from app.services.risk.auth_failures import AuthorizationFailureKind, authorization_failures
 
 _bearer = HTTPBearer(auto_error=False, description="Access token issued by the MASKX backend")
 
@@ -47,6 +48,8 @@ def require_roles(*roles: str) -> Callable[[CurrentUser], CurrentUser]:
 
     def dependency(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
         if user.role not in allowed:
+            # shadow-mode monitoring input (user id only); it cannot change the 403
+            authorization_failures().record(user.id, AuthorizationFailureKind.ROLE_DENIED)
             raise AuthorizationError("You do not have permission to perform this action.")
         return user
 

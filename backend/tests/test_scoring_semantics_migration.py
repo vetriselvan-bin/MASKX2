@@ -209,18 +209,34 @@ def test_the_policy_history_is_unchanged(settings, v6):
 
 
 def test_old_policy_versions_remain_readable_and_score_identically(settings, v6):
-    """The engine sees the same ACTIVE policy and produces the same assessment before and after the migration."""
+    """The engine sees the same ACTIVE policy and produces the same assessment before and after the migration.
+
+    Phase 4C.6.1.2: the provider now reads ``scoring_semantics``, so on the UNMIGRATED v6 database it fails closed (503)
+    instead of assuming legacy semantics. The v6 policy is therefore built from its stored values exactly as the
+    pre-4C.6.1.2 provider did (no semantics = legacy 1) and compared with what the provider reads after the migration."""
+    from sqlalchemy.orm import Session
+
+    from app.services.risk.policy_provider import RiskPolicyUnavailableError, scoring_policy_from_values
+
     now = datetime.now(timezone.utc)
 
-    def active_and_assessment():
+    def provider_policy():
         engine = build_meta_engine(settings)
         try:
-            from sqlalchemy.orm import Session
-
             with Session(engine) as session:
-                policy = load_active_policy(session)
+                return load_active_policy(session)
         finally:
             engine.dispose()
+
+    def stored_v6_policy():
+        with raw(settings.meta_db_path) as c:
+            row = c.execute(
+                "SELECT policy_version, scoring_weights, low_max, medium_min, medium_max, high_min, maximum_score "
+                "FROM risk_policies WHERE status = 'ACTIVE'"
+            ).fetchone()
+        return scoring_policy_from_values(*row)
+
+    def active_and_assessment(policy):
         events = [
             ScoredEvent("a" * 32, "SENSITIVE_DATA_ACCESS", now - timedelta(minutes=5), "0" * 16, 7, "x"),
             ScoredEvent("b" * 32, "BULK_DATA_REQUEST", now - timedelta(minutes=4), "1" * 16, 7, "x"),
@@ -228,11 +244,14 @@ def test_old_policy_versions_remain_readable_and_score_identically(settings, v6)
         result = compute_assessment(7, "x", events, policy, now)
         return policy, result.score, result.level, [s.status for s in result.signals]
 
-    before_policy, *before = active_and_assessment()
+    with pytest.raises(RiskPolicyUnavailableError):
+        provider_policy()  # new code on an unmigrated store: fail closed, never a guessed semantics
+    before_policy, *before = active_and_assessment(stored_v6_policy())
     migrate_v6_to_v7(settings)
-    after_policy, *after = active_and_assessment()
+    after_policy, *after = active_and_assessment(provider_policy())
     assert (before_policy.version, dict(before_policy.weights)) == (after_policy.version, dict(after_policy.weights))
     assert before_policy.version == "risk-policy-v2" and after_policy == before_policy
+    assert after_policy.scoring_semantics == 1
     assert before == after and before[0] > 0  # the same score, level and signal statuses under the same policy
 
 

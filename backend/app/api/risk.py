@@ -105,6 +105,7 @@ def to_self_response(a: RiskAssessment) -> RiskAssessmentSelfResponse:
 def to_admin_response(a: RiskAssessment) -> RiskAssessmentAdminResponse:
     return RiskAssessmentAdminResponse(
         **_common(a),
+        scoring_semantics=a.scoring_semantics,
         signals=[
             RiskSignalDetail(
                 signal=s.signal.value, status=s.status.value, weight=s.weight, contribution=s.contribution,

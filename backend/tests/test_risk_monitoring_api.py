@@ -166,10 +166,10 @@ def test_every_monitoring_route_is_get_only(client, env):
 
     spec = create_app().openapi()["paths"]
     paths = {p: m for p, m in spec.items() if p.startswith("/api/risk/monitoring")}
-    assert len(paths) == 7
+    assert len(paths) == 9  # Phase 4C.6.1.2 added /shadow-detections and /data-quality (GET only)
     for path, methods in paths.items():
         assert set(methods) == {"get"}, path
-    for path in ADMIN_ONLY + OWN + ["/users/1"]:
+    for path in ADMIN_ONLY + OWN + ["/users/1", "/shadow-detections", "/data-quality"]:
         for method in ("post", "put", "patch", "delete"):
             r = client.request(method.upper(), f"{BASE}{path}", headers=auth(env, ADMIN), json={})
             assert r.status_code == 405, (method, path)

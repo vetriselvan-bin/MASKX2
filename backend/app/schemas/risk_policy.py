@@ -21,6 +21,7 @@ from app.services.risk.policy_manager import (
     HistoryView,
     PolicyView,
     PreviewResult,
+    SemanticsInfo,
     SignalInfo,
     ValidationResult,
 )
@@ -32,6 +33,7 @@ SignalName = Literal[
 LevelName = Literal["LOW", "MEDIUM", "HIGH"]
 PolicyStatusName = Literal["DRAFT", "ACTIVE", "ARCHIVED"]
 ActionName = Literal["CREATED", "UPDATED", "CLONED", "ACTIVATED", "ARCHIVED"]
+SemanticsValue = Literal[1, 2]
 
 
 class _Request(BaseModel):
@@ -60,11 +62,18 @@ class RiskPolicyCreateRequest(_Request):
         max_length=16, description="signal name -> whole-number weight; every signal is required (names come from GET /signals)"
     )
     thresholds: ThresholdsRequest
+    # A strict int, not Literal[1, 2]: pydantic's Literal check accepts True, 1.0 and 2.0 even in strict mode.
+    scoring_semantics: int = Field(
+        ge=1, le=2,
+        description="REQUIRED, no default: 1 = legacy (any sensitive access scores), 2 = raw exposure (fully masked "
+        "access adds nothing). Fixed for the life of the version.",
+    )
     reason: str = Field(min_length=5, max_length=300, description="Why this policy is being created")
 
 
 class RiskPolicyUpdateRequest(_Request):
-    """Change a DRAFT. Only the fields present are changed (``weights`` and ``thresholds`` are replaced as a whole)."""
+    """Change a DRAFT. Only the fields present are changed (``weights`` and ``thresholds`` are replaced as a whole).
+    There is deliberately no ``scoring_semantics`` field: a version's semantics never changes after it is created."""
 
     expected_revision: int = Field(ge=1, le=2**31 - 1, description="The revision the editor loaded (optimistic lock)")
     reason: str = Field(min_length=5, max_length=300)
@@ -120,6 +129,7 @@ class RiskPolicyResponse(_Response):
     weights: dict[str, int]
     thresholds: ThresholdsResponse
     maximum_score: int
+    scoring_semantics: SemanticsValue
     status: PolicyStatusName
     revision: int
     change_reason: str
@@ -152,6 +162,9 @@ class RiskPolicyHistoryItem(_Response):
     revision: int
     reason: str
     summary: str
+    scoring_semantics: SemanticsValue | None = Field(
+        description="The semantics of this version; it is fixed at creation, so it applied to every entry of the version"
+    )
 
 
 class RiskPolicyHistoryResponse(_Response):
@@ -176,9 +189,16 @@ class SignalInfoResponse(_Response):
     evaluated: bool
 
 
+class SemanticsInfoResponse(_Response):
+    value: SemanticsValue
+    label: str
+    description: str
+
+
 class SignalCatalogueResponse(_Response):
     signals: list[SignalInfoResponse]
     maximum_score: int
+    scoring_semantics: list[SemanticsInfoResponse]
 
 
 class PreviewContribution(_Response):
@@ -221,7 +241,8 @@ def _thresholds(v: PolicyView) -> ThresholdsResponse:
 def to_policy_response(v: PolicyView) -> RiskPolicyResponse:
     return RiskPolicyResponse(
         id=v.id, policy_version=v.policy_version, policy_name=v.policy_name, description=v.description,
-        weights=dict(v.weights), thresholds=_thresholds(v), maximum_score=v.maximum_score, status=v.status,  # type: ignore[arg-type]
+        weights=dict(v.weights), thresholds=_thresholds(v), maximum_score=v.maximum_score,
+        scoring_semantics=v.scoring_semantics, status=v.status,  # type: ignore[arg-type]
         revision=v.revision, change_reason=v.change_reason, cloned_from_id=v.cloned_from_id, created_by=v.created_by,
         created_at=_stamp(v.created_at), updated_by=v.updated_by, updated_at=_stamp(v.updated_at),  # type: ignore[arg-type]
         activated_by=v.activated_by, activated_at=_stamp(v.activated_at), archived_at=_stamp(v.archived_at),
@@ -233,7 +254,7 @@ def to_history_item(h: HistoryView) -> RiskPolicyHistoryItem:
         id=h.id, policy_id=h.policy_id, policy_version=h.policy_version, action=h.action,  # type: ignore[arg-type]
         actor=h.actor, occurred_at=_stamp(h.occurred_at),  # type: ignore[arg-type]
         from_status=h.from_status, to_status=h.to_status, revision=h.revision,  # type: ignore[arg-type]
-        reason=h.reason, summary=h.summary,
+        reason=h.reason, summary=h.summary, scoring_semantics=h.scoring_semantics,  # type: ignore[arg-type]
     )
 
 
@@ -246,6 +267,10 @@ def to_validation_response(r: ValidationResult) -> RiskPolicyValidationResponse:
 
 def to_signal_info(s: SignalInfo) -> SignalInfoResponse:
     return SignalInfoResponse(signal=s.signal, description=s.description, evaluated=s.evaluated)  # type: ignore[arg-type]
+
+
+def to_semantics_info(s: SemanticsInfo) -> SemanticsInfoResponse:
+    return SemanticsInfoResponse(value=s.value, label=s.label, description=s.description)  # type: ignore[arg-type]
 
 
 def to_preview_response(r: PreviewResult) -> RiskPolicyPreviewResponse:

@@ -25,6 +25,13 @@ Default policy ``risk-policy-v1``
 
 The score is information only. Nothing in this module (or its callers in this phase) grants, widens or removes a
 permission; a LOW score never bypasses RBAC or the masking policies.
+
+Scoring semantics (Phase 4C.6.1, ``risk_policies.scoring_semantics``) decide what SENSITIVE_DATA_ACCESS means:
+
+    1  legacy (every policy stored before 4C.6.1): any persisted SENSITIVE_DATA_ACCESS event triggers the signal.
+    2  raw exposure: only an event whose evidence is RAW (raw, partially / e-mail / hash masked, mixed) triggers it;
+       FULL_MASK-only access adds nothing; UNKNOWN evidence makes the signal NOT_EVALUATED (0 points) unless a valid RAW
+       event exists as well. Every other signal, the window, the thresholds and the levels are identical.
 """
 
 from __future__ import annotations
@@ -58,6 +65,10 @@ BASELINE_SIGNALS: frozenset[RiskSignal] = frozenset({RiskSignal.UNUSUAL_ACCESS_P
 MAX_SCORE = 100
 _VERSION = re.compile(r"^[a-z][a-z0-9._-]{2,39}$")
 
+SCORING_SEMANTICS_LEGACY = 1
+SCORING_SEMANTICS_RAW_EXPOSURE = 2
+SCORING_SEMANTICS = (SCORING_SEMANTICS_LEGACY, SCORING_SEMANTICS_RAW_EXPOSURE)
+
 
 class InvalidRiskPolicyError(ValueError):
     """A policy was built with values outside the allowed shape (fixed text; carries no configuration value)."""
@@ -76,6 +87,7 @@ class RiskScoringPolicy:
     medium_min: int  # first score of the MEDIUM level
     high_min: int  # first score of the HIGH level
     evaluated_baseline_signals: frozenset[RiskSignal] = field(default_factory=frozenset)  # baseline detection available
+    scoring_semantics: int = SCORING_SEMANTICS_LEGACY
 
     def __post_init__(self) -> None:
         ok = (
@@ -90,6 +102,7 @@ class RiskScoringPolicy:
             and 0 < self.medium_min < self.high_min <= MAX_SCORE
             and isinstance(self.evaluated_baseline_signals, frozenset)
             and self.evaluated_baseline_signals <= BASELINE_SIGNALS
+            and type(self.scoring_semantics) is int and self.scoring_semantics in SCORING_SEMANTICS
         )
         if not ok:
             raise InvalidRiskPolicyError()
@@ -108,7 +121,9 @@ class RiskScoringPolicy:
         return RiskLevel.LOW
 
     def __hash__(self) -> int:  # the mapping proxy is not hashable by itself
-        return hash((self.version, self.window, tuple(sorted((k.value, v) for k, v in self.weights.items()))))
+        return hash((
+            self.version, self.window, tuple(sorted((k.value, v) for k, v in self.weights.items())), self.scoring_semantics,
+        ))
 
 
 DEFAULT_RISK_POLICY = RiskScoringPolicy(
@@ -156,5 +171,8 @@ __all__ = [
     "RiskPolicyProvider",
     "RiskScoringPolicy",
     "RiskSignal",
+    "SCORING_SEMANTICS",
+    "SCORING_SEMANTICS_LEGACY",
+    "SCORING_SEMANTICS_RAW_EXPOSURE",
     "StaticRiskPolicyProvider",
 ]

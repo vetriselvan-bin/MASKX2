@@ -11,6 +11,8 @@ What this layer does
 * ``preview`` is a pure calculation on a stored policy: it uses the same rules as the engine (``total_score``,
   ``RiskScoringPolicy.level_for``), writes nothing (no risk event, no audit row, no policy change) and executes no SQL
   against any banking database.
+* Every version carries a ``scoring_semantics`` (1 legacy, 2 raw exposure; Phase 4C.6.1.3). It is chosen when a draft is
+  created, copied unchanged by a clone and never edited afterwards, so no stored version is ever converted.
 * **Authorisation is not done here.** The Admin-only API decides who may call these methods and passes the authenticated
   user name as ``actor``.
 
@@ -52,7 +54,14 @@ from app.services.risk.policy_errors import (
 )
 from app.services.risk.policy_provider import scoring_policy_from_values
 from app.services.risk.scoring import total_score
-from app.services.risk.scoring_policy import BASELINE_SIGNALS, MAX_SCORE, RiskSignal
+from app.services.risk.scoring_policy import (
+    BASELINE_SIGNALS,
+    MAX_SCORE,
+    SCORING_SEMANTICS,
+    SCORING_SEMANTICS_LEGACY,
+    SCORING_SEMANTICS_RAW_EXPOSURE,
+    RiskSignal,
+)
 
 logger = logging.getLogger("maskx.risk_policy")
 
@@ -81,6 +90,22 @@ SIGNAL_DESCRIPTIONS: dict[str, str] = {
     "signal is NOT EVALUATED today.",
 }
 
+# Backend-owned catalogue of the scoring semantics (Phase 4C.6.1.3). A version's semantics is chosen explicitly when it
+# is created, copied unchanged by a clone and never changed afterwards (not even while it is a DRAFT), so every history
+# entry of a version was recorded under the semantics shown for it.
+SEMANTICS_LABELS: dict[int, str] = {
+    SCORING_SEMANTICS_LEGACY: "1 - legacy",
+    SCORING_SEMANTICS_RAW_EXPOSURE: "2 - raw exposure",
+}
+SEMANTICS_DESCRIPTIONS: dict[int, str] = {
+    SCORING_SEMANTICS_LEGACY: "Any sensitive access scores the SENSITIVE_DATA_ACCESS weight, whatever masking was "
+    "applied. This is how every policy created before scoring semantics existed behaves.",
+    SCORING_SEMANTICS_RAW_EXPOSURE: "SENSITIVE_DATA_ACCESS scores only when sensitive values were returned raw or "
+    "under any mask other than FULL_MASK (partial and email masks, mixed output and derived values all count as raw). "
+    "Fully masked output (FULL_MASK) adds nothing, and access whose masking evidence is unavailable is NOT EVALUATED "
+    "(0 points, never assumed safe).",
+}
+
 # ---- fixed, value-free messages -------------------------------------------------------------------------------------
 M_NAME = "The policy name must be 1-120 characters, without surrounding spaces or control characters."
 M_DESCRIPTION = "The description must be at most 500 characters and contain no control characters."
@@ -102,6 +127,11 @@ M_PAGINATION = "The page or page size is out of range."
 M_FILTER = "A filter value is not valid."
 M_UNKNOWN_FIELD = "The request contains a field that cannot be set."
 M_EMPTY_UPDATE = "An update must change at least one field."
+M_SEMANTICS = "The scoring semantics must be exactly 1 (legacy) or 2 (raw exposure)."
+W_RAW_EXPOSURE = (
+    "Scoring semantics 2: fully masked sensitive access no longer adds SENSITIVE_DATA_ACCESS points, and access "
+    "whose masking evidence is unavailable is NOT EVALUATED; raw or partially masked access still scores the full weight."
+)
 
 
 def _weight_message(signal: str) -> str:
@@ -135,10 +165,15 @@ class PolicyDefinition:
     medium_max: Any
     high_min: Any
     maximum_score: Any = MAX_SCORE
+    scoring_semantics: Any = SCORING_SEMANTICS_LEGACY
 
 
 def _is_int(value: Any) -> bool:
     return type(value) is int  # bool is rejected on purpose
+
+
+def _valid_semantics(value: Any) -> bool:
+    return _is_int(value) and value in SCORING_SEMANTICS
 
 
 def validate_definition(d: PolicyDefinition) -> tuple[list[str], list[str]]:
@@ -148,6 +183,8 @@ def validate_definition(d: PolicyDefinition) -> tuple[list[str], list[str]]:
         problems.append(M_NAME)
     if d.description is not None and not _clean_text(d.description, 0, MAX_DESCRIPTION_LENGTH, trimmed=False):
         problems.append(M_DESCRIPTION)
+    if not _valid_semantics(d.scoring_semantics):
+        problems.append(M_SEMANTICS)
 
     weights_ok = isinstance(d.weights, Mapping)
     if not weights_ok:
@@ -197,6 +234,8 @@ def validate_definition(d: PolicyDefinition) -> tuple[list[str], list[str]]:
             )
         if d.medium_min == 1 or d.low_max == 0:
             warnings.append("A score of 0 is the only LOW score; any single triggered signal raises the level.")
+        if d.scoring_semantics == SCORING_SEMANTICS_RAW_EXPOSURE:
+            warnings.append(W_RAW_EXPOSURE)
     return problems, warnings
 
 
@@ -244,6 +283,7 @@ class PolicyView:
     medium_max: int
     high_min: int
     maximum_score: int
+    scoring_semantics: int
     status: str
     revision: int
     change_reason: str
@@ -270,6 +310,7 @@ class HistoryView:
     revision: int
     reason: str
     summary: str
+    scoring_semantics: int | None  # the version's semantics, fixed at creation; None only if the version is gone
 
 
 @dataclass(frozen=True)
@@ -319,6 +360,17 @@ def signal_catalogue() -> tuple[SignalInfo, ...]:
     )
 
 
+@dataclass(frozen=True)
+class SemanticsInfo:
+    value: int
+    label: str
+    description: str
+
+
+def semantics_catalogue() -> tuple[SemanticsInfo, ...]:
+    return tuple(SemanticsInfo(v, SEMANTICS_LABELS[v], SEMANTICS_DESCRIPTIONS[v]) for v in SCORING_SEMANTICS)
+
+
 def _weights_of(row: RiskPolicy) -> dict[str, int]:
     """The stored weights restricted to known signals with integer values. A damaged DRAFT (the database only guarantees a
     JSON object) therefore still renders - and is then reported as invalid by ``validate_definition`` - instead of
@@ -336,18 +388,19 @@ def _view(row: RiskPolicy) -> PolicyView:
     return PolicyView(
         id=row.id, policy_version=row.policy_version, policy_name=row.policy_name, description=row.description,
         weights=_weights_of(row), low_max=row.low_max, medium_min=row.medium_min, medium_max=row.medium_max,
-        high_min=row.high_min, maximum_score=row.maximum_score, status=row.status, revision=row.revision,
+        high_min=row.high_min, maximum_score=row.maximum_score, scoring_semantics=row.scoring_semantics,
+        status=row.status, revision=row.revision,
         change_reason=row.change_reason, cloned_from_id=row.cloned_from_id, created_by=row.created_by,
         created_at=row.created_at, updated_by=row.updated_by, updated_at=row.updated_at,
         activated_by=row.activated_by, activated_at=row.activated_at, archived_at=row.archived_at,
     )
 
 
-def _history_view(row: RiskPolicyHistory) -> HistoryView:
+def _history_view(row: RiskPolicyHistory, semantics: int | None) -> HistoryView:
     return HistoryView(
         id=row.id, policy_id=row.policy_id, policy_version=row.policy_version, action=row.action, actor=row.actor,
         occurred_at=row.occurred_at, from_status=row.from_status, to_status=row.to_status, revision=row.revision,
-        reason=row.reason, summary=row.summary,
+        reason=row.reason, summary=row.summary, scoring_semantics=semantics,
     )
 
 
@@ -355,6 +408,7 @@ def _definition_of(row: RiskPolicy) -> PolicyDefinition:
     return PolicyDefinition(
         name=row.policy_name, description=row.description, weights=_weights_of(row), low_max=row.low_max,
         medium_min=row.medium_min, medium_max=row.medium_max, high_min=row.high_min, maximum_score=row.maximum_score,
+        scoring_semantics=row.scoring_semantics,
     )
 
 
@@ -365,7 +419,7 @@ def _ranges(d: PolicyDefinition) -> str:
 def describe(d: PolicyDefinition) -> str:
     """A safe one-line summary: signal names, integers and level names only."""
     weights = ", ".join(f"{s}={d.weights[s]}" for s in SIGNAL_ORDER)
-    return f"weights {weights}; {_ranges(d)}"
+    return f"weights {weights}; {_ranges(d)}; scoring semantics {d.scoring_semantics}"
 
 
 def diff_summary(old: PolicyDefinition, new: PolicyDefinition) -> str:
@@ -495,7 +549,9 @@ class RiskPolicyService:
             raise RiskPolicyValidationError((M_FILTER,))
         with self._read() as session:
             session.expire_all()
-            query = select(RiskPolicyHistory)
+            query = select(RiskPolicyHistory, RiskPolicy.scoring_semantics).outerjoin(
+                RiskPolicy, RiskPolicy.id == RiskPolicyHistory.policy_id
+            )
             count = select(func.count()).select_from(RiskPolicyHistory)
             if policy_id is not None:
                 query = query.where(RiskPolicyHistory.policy_id == policy_id)
@@ -504,10 +560,10 @@ class RiskPolicyService:
                 query = query.where(RiskPolicyHistory.action == action)
                 count = count.where(RiskPolicyHistory.action == action)
             total = session.scalar(count) or 0
-            rows = session.scalars(
+            rows = session.execute(
                 query.order_by(RiskPolicyHistory.id.desc()).limit(page_size).offset((page - 1) * page_size)
             ).all()
-            return Page(tuple(_history_view(r) for r in rows), total, page, page_size)
+            return Page(tuple(_history_view(h, semantics) for h, semantics in rows), total, page, page_size)
 
     # ---- validation and preview (read-only) ------------------------------------------------------------------
     def validate_policy(self, policy_id: Any) -> ValidationResult:
@@ -541,7 +597,7 @@ class RiskPolicyService:
             score = total_score(c.contribution for c in contributions)
             policy = scoring_policy_from_values(
                 row.policy_version, row.scoring_weights, row.low_max, row.medium_min, row.medium_max, row.high_min,
-                row.maximum_score,
+                row.maximum_score, row.scoring_semantics,
             )
             return PreviewResult(_view(row), contributions, score, policy.level_for(score).value, tuple(warnings))
 
@@ -575,7 +631,8 @@ class RiskPolicyService:
         row = RiskPolicy(
             policy_version=self._next_version(session), policy_name=d.name, description=d.description,
             scoring_weights=_canonical_weights(d.weights), low_max=d.low_max, medium_min=d.medium_min,
-            medium_max=d.medium_max, high_min=d.high_min, maximum_score=d.maximum_score, status="DRAFT", revision=1,
+            medium_max=d.medium_max, high_min=d.high_min, maximum_score=d.maximum_score,
+            scoring_semantics=d.scoring_semantics, status="DRAFT", revision=1,
             change_reason=reason, cloned_from_id=cloned_from, created_by=actor, created_at=now, updated_by=actor,
             updated_at=now,
         )
@@ -604,7 +661,7 @@ class RiskPolicyService:
             definition = PolicyDefinition(
                 name=new_name, description=src.description, weights=src.weights, low_max=src.low_max,
                 medium_min=src.medium_min, medium_max=src.medium_max, high_min=src.high_min,
-                maximum_score=src.maximum_score,
+                maximum_score=src.maximum_score, scoring_semantics=src.scoring_semantics,
             )
             problems, _ = validate_definition(definition)
             if problems:
@@ -618,7 +675,8 @@ class RiskPolicyService:
 
     def update_draft(self, actor: Any, policy_id: Any, expected_revision: Any, changes: Mapping[str, Any], reason: Any) -> PolicyView:
         """Change a DRAFT. ``changes`` may hold ``policy_name``, ``description``, ``weights`` (the complete mapping) and
-        any of ``low_max`` / ``medium_min`` / ``medium_max`` / ``high_min``; omitted fields keep their stored value."""
+        any of ``low_max`` / ``medium_min`` / ``medium_max`` / ``high_min``; omitted fields keep their stored value.
+        ``scoring_semantics`` is not editable: it is chosen at creation (or copied by a clone) and never converted."""
         actor, reason = _check_actor(actor), _check_reason(reason)
         expected = _check_revision(expected_revision)
         allowed = {"policy_name", "description", "weights", "low_max", "medium_min", "medium_max", "high_min"}
@@ -639,7 +697,7 @@ class RiskPolicyService:
                 weights=changes.get("weights", old.weights), low_max=changes.get("low_max", old.low_max),
                 medium_min=changes.get("medium_min", old.medium_min),
                 medium_max=changes.get("medium_max", old.medium_max), high_min=changes.get("high_min", old.high_min),
-                maximum_score=old.maximum_score,
+                maximum_score=old.maximum_score, scoring_semantics=old.scoring_semantics,
             )
             problems, _ = validate_definition(new)
             if problems:
@@ -720,12 +778,16 @@ __all__ = [
     "PolicyView",
     "PreviewResult",
     "RiskPolicyService",
+    "SEMANTICS_DESCRIPTIONS",
+    "SEMANTICS_LABELS",
     "SIGNAL_ORDER",
+    "SemanticsInfo",
     "SignalContribution",
     "SignalInfo",
     "ValidationResult",
     "describe",
     "diff_summary",
+    "semantics_catalogue",
     "signal_catalogue",
     "validate_definition",
 ]

@@ -637,6 +637,9 @@ def test_no_http_route_can_read_or_write_risk_events():
         "/api/risk/policies/{policy_id}", "/api/risk/policies/{policy_id}/validate",
         "/api/risk/policies/{policy_id}/preview", "/api/risk/policies/{policy_id}/activate",
         "/api/risk/policies/{policy_id}/clone",
+        # Phase 4C.6.1.2: read-only, Admin-only monitoring views (shadow detectors; evidence health and audit
+        # reconciliation). GET only; they never write risk events or audit rows.
+        "/api/risk/monitoring/shadow-detections", "/api/risk/monitoring/data-quality",
     }, paths
 
 

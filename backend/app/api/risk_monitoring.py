@@ -6,6 +6,8 @@
     GET /api/risk/monitoring/users/{user_id}      one user: identity (incl. role) + the full explainable assessment
     GET /api/risk/monitoring/events               risk-event feed (filters: type, severity, user, connection, period)
     GET /api/risk/monitoring/enforcement          Phase 4C.3 enforcement decisions (filters: level, action, user, ...)
+    GET /api/risk/monitoring/shadow-detections    Phase 4C.6.1.2 shadow-mode detectors (never scored, never enforced)
+    GET /api/risk/monitoring/data-quality         Phase 4C.6.1.2 NOT_EVALUATED evidence + audit reconciliation (read-only)
 
     Own data - any authenticated active user (the identity is the authenticated one; no endpoint takes a user here):
     GET /api/risk/monitoring/me/events            the caller's own risk events
@@ -36,6 +38,13 @@ from app.schemas.risk import RiskAssessmentAdminResponse
 from app.schemas.risk_monitoring import (
     ActivityPoint,
     CountItem,
+    DataQualityResponse,
+    EvidenceHealthInfo,
+    ReconciliationInfo,
+    ShadowDetectionEntry,
+    ShadowDetectionsResponse,
+    ShadowRule,
+    ShadowUserEntry,
     EnforcementEntry,
     EnforcementListResponse,
     EnforcementSummary,
@@ -70,6 +79,17 @@ from app.services.risk.monitoring import (
     SortOrder,
 )
 from app.services.risk.scoring_policy import RiskLevel
+from app.services.risk.shadow_detectors import (
+    AUTH_FAILURE_SPAN,
+    AUTH_FAILURES,
+    BURST_EXECUTIONS,
+    BURST_SPAN,
+    DETECTOR_MODE,
+    ORG_TIMEZONE_NAME,
+    SENSITIVE_BURST_EXECUTIONS,
+    SENSITIVE_BURST_SPAN,
+    ShadowDetector,
+)
 
 router = APIRouter(prefix="/risk/monitoring", tags=["risk-monitoring"])
 
@@ -165,6 +185,7 @@ def _scoring(assessments) -> ScoringInfo:
     first = assessments[0]
     return ScoringInfo(
         policy_version=first.policy_version, window_start=_stamp(first.window_start), window_end=_stamp(first.window_end),
+        scoring_semantics=first.scoring_semantics,
     )
 
 
@@ -341,6 +362,115 @@ def enforcement(
     return EnforcementListResponse(
         items=[_enforcement(v) for v in result.items], total=result.total, page=result.page,
         page_size=result.page_size, total_pages=result.total_pages, period=_period(resolved),
+    )
+
+
+def _minutes(span) -> int:
+    return int(span.total_seconds() // 60)
+
+
+_SHADOW_RULES = [
+    ShadowRule(detector="UNUSUAL_ACCESS_TIME",
+               rule=f"An execution at or after 20:00 or before 08:00, or on a Sunday ({ORG_TIMEZONE_NAME})."),
+    ShadowRule(detector="UNUSUAL_ACCESS_PATTERN",
+               rule=f"At least {BURST_EXECUTIONS} executions within {_minutes(BURST_SPAN)} minutes, or at least "
+                    f"{SENSITIVE_BURST_EXECUTIONS} sensitive-output executions within {_minutes(SENSITIVE_BURST_SPAN)} "
+                    "minutes."),
+    ShadowRule(detector="AUTHORIZATION_FAILURE",
+               rule=f"At least {AUTH_FAILURES} authorization failures (role-denied requests and failed sign-ins of the "
+                    f"account) within {_minutes(AUTH_FAILURE_SPAN)} minutes."),
+]
+_SHADOW_NOTES = [
+    "Shadow mode: detections are shown for monitoring only. They add no risk points, change no risk level, mask or "
+    "block nothing, and do not change any risk policy weight or threshold.",
+    "Time rules are evaluated in Asia/Kolkata (IST, UTC+05:30); timestamps in this response are UTC.",
+    "Authorization failures are recorded in the memory of this backend process only: the record starts empty when the "
+    "process starts, is lost on restart and is not shared between worker processes. Query detections are computed "
+    "from stored risk events and survive restarts.",
+]
+_QUALITY_NOTES = [
+    "Read-only: no audit row or risk event is created, changed, repaired or deleted by this view.",
+    "Unique counts come from the metadata database and survive restarts. Process-local counters (classification "
+    "reads, write failures) start at zero when the backend process starts and reset on every restart.",
+    "Under scoring semantics 2 an UNKNOWN sensitive event is NOT_EVALUATED: it adds no points and is never assumed "
+    "safe, while a valid RAW event of the same user still scores. Under semantics 1 every sensitive event scores.",
+    "Audit rows written before risk-event collection existed (Phase 4C.1), or while it was disabled, have no events "
+    "by design and appear as missing.",
+]
+
+
+@router.get(
+    "/shadow-detections", response_model=ShadowDetectionsResponse,
+    summary="Shadow-mode detector results (Admin; never scored or enforced)", responses=_AUTH_ERRORS,
+)
+def shadow_detections(
+    response: Response,
+    _admin: CurrentUser = Depends(require_admin),
+    service: RiskMonitoringService = Depends(get_monitoring_service),
+) -> ShadowDetectionsResponse:
+    """Unusual access time (Asia/Kolkata), unusual access pattern and authorization-failure detections over the
+    trailing 24-hour window. **Admin only.** Informational: nothing here feeds a score or an enforcement decision."""
+    _no_store(response)
+    data = service.shadow()
+    users = [
+        ShadowUserEntry(
+            user_id=r.actor_id, username=r.username, role=data.roles.get(r.actor_id),
+            detections=[
+                ShadowDetectionEntry(
+                    detector=d.detector.value, detected=True, occurrences=d.occurrences, event_ids=list(d.event_ids),
+                    first_at=_stamp(d.first_at) if d.first_at else None,
+                    last_at=_stamp(d.last_at) if d.last_at else None, reason=d.reason,
+                )
+                for d in r.detections if d.detected
+            ],
+        )
+        for r in data.reports
+    ]
+    return ShadowDetectionsResponse(
+        generated_at=_stamp(service.now()), mode=DETECTOR_MODE.value, affects_score=False, affects_enforcement=False,
+        timezone=ORG_TIMEZONE_NAME, window_start=_stamp(data.window_start), window_end=_stamp(data.window_end),
+        rules=_SHADOW_RULES, users=users,
+        totals=[
+            CountItem(name=d.value, count=sum(d in r.detected for r in data.reports)) for d in ShadowDetector
+        ],
+        authorization_failures_recorded_since=_stamp(data.failures_recorded_since),
+        anonymous_login_failures=data.anonymous_login_failures, throttled_logins=data.throttled_logins,
+        notes=_SHADOW_NOTES,
+    )
+
+
+@router.get(
+    "/data-quality", response_model=DataQualityResponse,
+    summary="NOT_EVALUATED evidence and audit reconciliation (Admin, read-only)", responses={**_AUTH_ERRORS, **_INVALID},
+)
+def data_quality(
+    response: Response,
+    period: Annotated[PeriodRequest, Depends(period_request)],
+    _admin: CurrentUser = Depends(require_admin),
+    service: RiskMonitoringService = Depends(get_monitoring_service),
+) -> DataQualityResponse:
+    """Sensitive-exposure evidence that cannot be evaluated (unique events vs. classification reads) and audit rows
+    versus the risk events they should have produced, for the selected period. **Admin only.** Ids and counts only."""
+    _no_store(response)
+    resolved = service.period(period)
+    q = service.data_quality(resolved)
+    e, r = q.evidence, q.reconciliation
+    return DataQualityResponse(
+        generated_at=_stamp(service.now()), period=_period(resolved),
+        evidence=EvidenceHealthInfo(
+            active_scoring_semantics=e.scoring_semantics, sensitive_events=e.sensitive_events, raw_events=e.raw_events,
+            masked_only_events=e.masked_only_events, unknown_events=e.unknown_events, affected_users=e.affected_users,
+            unknown_event_ids=e.unknown_event_ids, unknown_classification_reads=e.unknown_classification_reads,
+        ),
+        reconciliation=ReconciliationInfo(
+            audit_rows=r.audit_rows, success_rows=r.success_rows, policy_denied_rows=r.policy_denied_rows,
+            no_event_expected_rows=r.no_event_expected_rows, expected_events=r.expected_events,
+            matched_events=r.matched_events, missing_events=r.missing_events,
+            missing_execution_ids=r.missing_execution_ids, orphan_events=r.orphan_events,
+            orphan_event_ids=r.orphan_event_ids, event_write_failures=r.event_write_failures,
+            audit_write_failures=r.audit_write_failures,
+        ),
+        process_started_at=_stamp(q.process_started_at), read_only=True, notes=_QUALITY_NOTES,
     )
 
 

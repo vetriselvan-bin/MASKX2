@@ -54,7 +54,7 @@ def call(client, env, method, path="", *, user=ADMIN, **kw):
 def body(**over):
     base = dict(
         policy_name="Tighter policy", description="Lower the bar for sensitive access.",
-        weights=dict(DEFAULT_WEIGHTS), thresholds=dict(DEFAULT_THRESHOLDS), reason=REASON,
+        weights=dict(DEFAULT_WEIGHTS), thresholds=dict(DEFAULT_THRESHOLDS), scoring_semantics=1, reason=REASON,
     )
     base.update(over)
     return base

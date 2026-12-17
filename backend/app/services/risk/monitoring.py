@@ -11,6 +11,19 @@ survive) and the audit table's own columns can never carry SQL text, parameters,
 Every client-supplied value is a bound parameter (``LIKE`` wildcards are escaped); no client text becomes SQL.
 
 Failures of the metadata database surface as :class:`MonitoringUnavailableError` (fixed text, no driver message).
+
+Phase 4C.6.1.2 adds three read-only views (Admin only at the API):
+
+* shadow detections - the shadow-mode detectors of ``shadow_detectors`` over the scoring window; never a score input;
+* evidence health - SENSITIVE_DATA_ACCESS events whose exposure evidence is UNKNOWN (the events that make the signal
+  NOT_EVALUATED under scoring semantics 2), counted as UNIQUE EVENTS from the store, next to the process-local count
+  of classification READS (every assessment re-reads and re-classifies the same events, so reads >= events);
+* audit reconciliation - audit rows versus the lifecycle risk events they should have produced. Visibility only:
+  nothing is repaired, inserted, updated or deleted, and the append-only audit table is only ever SELECTed.
+
+Process-local counters (classification reads, event/audit write failures, the authorization-failure record) start at
+zero when the backend process starts and are lost on restart; they are per worker process. Everything counted from the
+database (unique events, reconciliation) survives restarts.
 """
 
 from __future__ import annotations
@@ -28,11 +41,24 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import MaskxError
 from app.models.meta import AppUser, QueryAuditLog, RiskEvent
+from app.services.audit.query_audit import QueryAuditWriter
 from app.services.risk.assessment_service import MAX_ROSTER, RiskAssessmentService, utc_now
+from app.services.risk.auth_failures import AuthorizationFailureLog, authorization_failures
+from app.services.risk.event_reader import RiskEventReader
+from app.services.risk.event_store import RiskEventWriter
+from app.services.risk.events import DENIAL_ERROR_CODES
+from app.services.risk.exposure import SENSITIVE_EVENT_TYPE, SensitiveExposure, classify_exposure
+from app.services.risk.policy_provider import RiskPolicyUnavailableError, load_active_policy
 from app.services.risk.scoring import RiskAssessment
 from app.services.risk.scoring_policy import RiskLevel
+from app.services.risk.shadow_detectors import SHADOW_WINDOW, ShadowReport, evaluate_all
 
 logger = logging.getLogger("maskx.risk_monitoring")
+
+PROCESS_STARTED_AT = datetime.now(timezone.utc)  # when this backend process loaded the monitoring code
+MAX_SAMPLE_IDS = 20
+MAX_EVIDENCE_ROWS = 100_000
+_LIFECYCLE_TYPES = ("QUERY_SUCCESS", "QUERY_DENIED")
 
 DEFAULT_PAGE_SIZE = 25
 MAX_PAGE_SIZE = 100
@@ -197,6 +223,53 @@ class Overview:
     activity: list[ActivityBucket]
     enforcement: EnforcementCounts
     recent_blocks: list[EnforcementView] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ShadowOverview:
+    window_start: datetime
+    window_end: datetime
+    reports: list[ShadowReport]
+    roles: dict[int, str]
+    failures_recorded_since: datetime
+    anonymous_login_failures: int
+    throttled_logins: int
+
+
+@dataclass(frozen=True)
+class EvidenceHealth:
+    scoring_semantics: int | None  # of the ACTIVE policy; None when it cannot be read
+    sensitive_events: int  # unique SENSITIVE_DATA_ACCESS events in the period
+    raw_events: int
+    masked_only_events: int
+    unknown_events: int  # unique events whose evidence is UNKNOWN (NOT_EVALUATED under semantics 2)
+    affected_users: int  # distinct actors with at least one UNKNOWN event
+    unknown_event_ids: list[str]  # newest first, at most MAX_SAMPLE_IDS
+    unknown_classification_reads: int  # process-local: UNKNOWN classifications made by scoring reads since start
+
+
+@dataclass(frozen=True)
+class Reconciliation:
+    audit_rows: int
+    success_rows: int
+    policy_denied_rows: int
+    no_event_expected_rows: int  # other failures (enforcement blocks/refusals, errors): no lifecycle event by design
+    expected_events: int
+    matched_events: int
+    missing_events: int
+    missing_execution_ids: list[str]  # newest first, at most MAX_SAMPLE_IDS
+    orphan_events: int  # lifecycle events whose execution has no audit row
+    orphan_event_ids: list[str]
+    event_write_failures: int  # process-local
+    audit_write_failures: int  # process-local
+
+
+@dataclass(frozen=True)
+class DataQuality:
+    period: Period
+    evidence: EvidenceHealth
+    reconciliation: Reconciliation
+    process_started_at: datetime
 
 
 # ------------------------------------------------------------------------------------------------------------------
@@ -531,6 +604,109 @@ class RiskMonitoringService:
         items = [v for v in (classify_enforcement(r) for r in rows) if v is not None]
         return Page(items, int(total), page, page_size)
 
+    # -- shadow-mode detectors (Phase 4C.6.1.2) ----------------------------------------------------------------
+    def shadow(self, failures: AuthorizationFailureLog | None = None) -> ShadowOverview:
+        """The shadow detections over the fixed 24-hour window. Reads events with the scoring reader (one snapshot);
+        never assesses, never writes, never changes a score or an enforcement decision."""
+        log = failures or authorization_failures()
+        end = self._clock()
+        start = end - SHADOW_WINDOW
+        try:
+            events = RiskEventReader(self._session).read(start, end)
+            users = self._session.execute(select(AppUser.id, AppUser.username, AppUser.role)).tuples().all()
+        except SQLAlchemyError as exc:
+            self._fail(exc)
+        names = {i: n for i, n, _ in users}
+        reports = [r for r in evaluate_all(events, log.snapshot(), names, start, end) if r.detected]
+        anonymous, throttled = log.anonymous_counts()
+        return ShadowOverview(start, end, reports, {i: r for i, _, r in users}, log.started_at, anonymous, throttled)
+
+    # -- evidence health + audit reconciliation (Phase 4C.6.1.2) ------------------------------------------------
+    def data_quality(self, period: Period) -> DataQuality:
+        try:
+            return DataQuality(period, self._evidence(period), self._reconciliation(period), PROCESS_STARTED_AT)
+        except SQLAlchemyError as exc:
+            self._fail(exc)
+
+    def _evidence(self, period: Period) -> EvidenceHealth:
+        try:
+            semantics: int | None = load_active_policy(self._session).scoring_semantics
+        except RiskPolicyUnavailableError:
+            semantics = None
+        rows = self._session.execute(
+            select(RiskEvent.event_id, RiskEvent.actor_id, RiskEvent.event_metadata, RiskEvent.severity)
+            .where(
+                RiskEvent.event_type == SENSITIVE_EVENT_TYPE,
+                RiskEvent.occurred_at >= _naive(period.start), RiskEvent.occurred_at <= _naive(period.end),
+            )
+            .order_by(RiskEvent.occurred_at.desc(), RiskEvent.id.desc())
+            .limit(MAX_EVIDENCE_ROWS + 1)
+        ).all()
+        if len(rows) > MAX_EVIDENCE_ROWS:  # never a silently partial answer
+            logger.error("RISK MONITORING READ FAILED: error=EvidenceWindowTooLarge")
+            raise MonitoringUnavailableError()
+        counts = {x: 0 for x in SensitiveExposure}
+        unknown_ids: list[str] = []
+        affected: set[int] = set()
+        for event_id, actor_id, metadata, severity in rows:
+            exposure = classify_exposure(metadata, severity)  # the metadata text goes no further than this call
+            counts[exposure] += 1
+            if exposure is SensitiveExposure.UNKNOWN:
+                affected |= {actor_id}
+                if len(unknown_ids) < MAX_SAMPLE_IDS:
+                    unknown_ids.append(event_id)
+        return EvidenceHealth(
+            scoring_semantics=semantics, sensitive_events=len(rows), raw_events=counts[SensitiveExposure.RAW],
+            masked_only_events=counts[SensitiveExposure.MASKED_ONLY], unknown_events=counts[SensitiveExposure.UNKNOWN],
+            affected_users=len(affected), unknown_event_ids=unknown_ids,
+            unknown_classification_reads=RiskEventReader.unknown_evidence_count(),
+        )
+
+    def _reconciliation(self, period: Period) -> Reconciliation:
+        in_period = (QueryAuditLog.occurred_at >= _naive(period.start), QueryAuditLog.occurred_at <= _naive(period.end))
+        is_success = QueryAuditLog.outcome == "success"
+        is_denial = (QueryAuditLog.outcome == "failure") & QueryAuditLog.error_code.in_(sorted(DENIAL_ERROR_CODES))
+        expected_type = case((is_success, "QUERY_SUCCESS"), (is_denial, "QUERY_DENIED"), else_=None)
+        has_event = (
+            select(RiskEvent.id)
+            .where(RiskEvent.execution_id == QueryAuditLog.execution_id, RiskEvent.event_type == expected_type)
+            .exists()
+        )
+        total, success, denied, matched = self._session.execute(
+            select(
+                func.count(),
+                func.coalesce(func.sum(case((is_success, 1), else_=0)), 0),
+                func.coalesce(func.sum(case((is_denial, 1), else_=0)), 0),
+                func.coalesce(func.sum(case(((is_success | is_denial) & has_event, 1), else_=0)), 0),
+            ).select_from(QueryAuditLog).where(*in_period)
+        ).one()
+        missing_ids = list(self._session.scalars(
+            select(QueryAuditLog.execution_id)
+            .where(*in_period, is_success | is_denial, ~has_event)
+            .order_by(QueryAuditLog.occurred_at.desc(), QueryAuditLog.id.desc())
+            .limit(MAX_SAMPLE_IDS)
+        ))
+        no_audit = ~select(QueryAuditLog.id).where(QueryAuditLog.execution_id == RiskEvent.execution_id).exists()
+        orphan_where = (
+            RiskEvent.event_type.in_(_LIFECYCLE_TYPES),
+            RiskEvent.occurred_at >= _naive(period.start), RiskEvent.occurred_at <= _naive(period.end),
+            no_audit,
+        )
+        orphans = self._session.scalar(select(func.count()).select_from(RiskEvent).where(*orphan_where)) or 0
+        orphan_ids = list(self._session.scalars(
+            select(RiskEvent.event_id).where(*orphan_where)
+            .order_by(RiskEvent.occurred_at.desc(), RiskEvent.id.desc()).limit(MAX_SAMPLE_IDS)
+        ))
+        total, success, denied, matched = int(total), int(success), int(denied), int(matched)
+        return Reconciliation(
+            audit_rows=total, success_rows=success, policy_denied_rows=denied,
+            no_event_expected_rows=total - success - denied, expected_events=success + denied,
+            matched_events=matched, missing_events=success + denied - matched, missing_execution_ids=missing_ids,
+            orphan_events=int(orphans), orphan_event_ids=orphan_ids,
+            event_write_failures=RiskEventWriter.failure_count(),
+            audit_write_failures=QueryAuditWriter.audit_failure_count(),
+        )
+
     def _fail(self, exc: Exception) -> None:
         logger.error("RISK MONITORING READ FAILED: error=%s", type(exc).__name__)
         try:
@@ -541,6 +717,7 @@ class RiskMonitoringService:
 
 
 __all__ = [
+    "DataQuality", "EvidenceHealth", "PROCESS_STARTED_AT", "Reconciliation", "SHADOW_WINDOW", "ShadowOverview",
     "ActivityBucket", "DEFAULT_PAGE_SIZE", "DEFAULT_RANGE", "EnforcementCounts", "EnforcementFilters",
     "EnforcementView", "EventFilters", "EventView", "LeaderboardRow", "MAX_PAGE", "MAX_PAGE_SIZE", "MAX_SPAN_DAYS",
     "MonitoringUnavailableError", "Overview", "Page", "Period", "PeriodRequest", "RANGES", "RiskMonitoringService",
